@@ -20,6 +20,7 @@ import dev.langchain4j.rag.DefaultRetrievalAugmentor;
 import dev.langchain4j.rag.RetrievalAugmentor;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
+import dev.langchain4j.rag.query.Query;
 import dev.langchain4j.rag.query.router.LanguageModelQueryRouter;
 import dev.langchain4j.rag.query.router.QueryRouter;
 import dev.langchain4j.rag.query.transformer.CompressingQueryTransformer;
@@ -30,7 +31,10 @@ import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import jakarta.enterprise.context.Dependent;
 
 import java.io.Serializable;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 @Dependent
@@ -70,17 +74,33 @@ public class LlmClient implements Serializable {
                 "Document sur le tourisme au Maroc, les villes touristiques et la gastronomie marocaine."
         );
 
-        QueryRouter queryRouter =
+        QueryRouter routeurDocuments =
                 new LanguageModelQueryRouter(model, descriptions);
+
+        // Test 4 : eviter le RAG inutile
+
+        QueryRouter queryRouter =
+                new MonQueryRouter(model, routeurDocuments);
 
         // Test 2 : transformation de la question
 
-        QueryTransformer queryTransformer =
+        QueryTransformer compressingTransformer =
                 CompressingQueryTransformer.builder()
                         .chatModel(model)
                         .build();
 
-        // Combinaison de la transformation et du routage
+        QueryTransformer queryTransformer = query -> {
+
+            // Ne pas transformer les salutations simples
+
+            if (estSalutation(query.text())) {
+                return Collections.singletonList(query);
+            }
+
+            return compressingTransformer.transform(query);
+        };
+
+        // Combinaison des fonctionnalites
 
         RetrievalAugmentor retrievalAugmentor =
                 DefaultRetrievalAugmentor.builder()
@@ -96,6 +116,91 @@ public class LlmClient implements Serializable {
                 .chatMemory(chatMemory)
                 .retrievalAugmentor(retrievalAugmentor)
                 .build();
+    }
+
+    // Identification des salutations simples
+
+    private static boolean estSalutation(String texte) {
+
+        String question = texte.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\p{Punct}]+", "")
+                .trim();
+
+        return question.matches(
+                "bonjour|bonsoir|salut|hello|hi|merci|au revoir"
+        );
+    }
+
+    // Test 4 : routeur personnalise
+
+    private static class MonQueryRouter implements QueryRouter {
+
+        private final ChatModel model;
+        private final QueryRouter routeurDocuments;
+
+        public MonQueryRouter(
+                ChatModel model,
+                QueryRouter routeurDocuments) {
+
+            this.model = model;
+            this.routeurDocuments = routeurDocuments;
+        }
+
+        @Override
+        public Collection<ContentRetriever> route(Query query) {
+
+            if (estSalutation(query.text())) {
+
+                System.out.println(
+                        "Test 4 - Pas de RAG : " + query.text());
+
+                return Collections.emptyList();
+            }
+
+            String question = """
+                    Tu es un classificateur de requetes.
+
+                    Determine si la requete concerne au moins
+                    un des domaines suivants :
+
+                    - Intelligence artificielle, machine learning,
+                      LLM, fine-tuning, RAG, prompt engineering.
+                    - Tourisme au Maroc, villes, monuments,
+                      gastronomie marocaine.
+                    - Questions relatives aux documents fournis.
+
+                    Si la requete concerne un de ces domaines,
+                    reponds oui, meme si tu connais deja la reponse.
+
+                    Sinon, reponds non.
+
+                    Reponds uniquement par oui ou non.
+                    Ne reponds pas a la requete elle-meme.
+
+                    Requete : %s
+                    """.formatted(query.text());
+
+            String reponse = model.chat(question);
+
+            System.out.println(
+                    "Test 4 - Question : " + query.text());
+
+            System.out.println(
+                    "Test 4 - Decision : " + reponse);
+
+            if (reponse.trim().equalsIgnoreCase("non")) {
+
+                System.out.println("Test 4 - Pas de RAG");
+
+                return Collections.emptyList();
+
+            } else {
+
+                System.out.println("Test 4 - RAG active");
+
+                return routeurDocuments.route(query);
+            }
+        }
     }
 
     private ContentRetriever creerContentRetriever(
