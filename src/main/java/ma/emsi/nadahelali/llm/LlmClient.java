@@ -20,6 +20,8 @@ import dev.langchain4j.rag.DefaultRetrievalAugmentor;
 import dev.langchain4j.rag.RetrievalAugmentor;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
+import dev.langchain4j.rag.query.router.LanguageModelQueryRouter;
+import dev.langchain4j.rag.query.router.QueryRouter;
 import dev.langchain4j.rag.query.transformer.CompressingQueryTransformer;
 import dev.langchain4j.rag.query.transformer.QueryTransformer;
 import dev.langchain4j.service.AiServices;
@@ -28,8 +30,8 @@ import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import jakarta.enterprise.context.Dependent;
 
 import java.io.Serializable;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 @Dependent
 public class LlmClient implements Serializable {
@@ -49,29 +51,70 @@ public class LlmClient implements Serializable {
                 .logResponses(true)
                 .build();
 
-        // Phase 1 : ingestion des documents
+        EmbeddingModel embeddingModel =
+                new AllMiniLmL6V2EmbeddingModel();
+
+        // Test 3 : deux magasins d'embeddings distincts
+
+        ContentRetriever retrieverRag =
+                creerContentRetriever("rag.pdf", embeddingModel);
+
+        ContentRetriever retrieverTourisme =
+                creerContentRetriever("tourisme-maroc.pdf", embeddingModel);
+
+        Map<ContentRetriever, String> descriptions = Map.of(
+                retrieverRag,
+                "Document sur l'intelligence artificielle, les LLM, le fine-tuning et le RAG.",
+
+                retrieverTourisme,
+                "Document sur le tourisme au Maroc, les villes touristiques et la gastronomie marocaine."
+        );
+
+        QueryRouter queryRouter =
+                new LanguageModelQueryRouter(model, descriptions);
+
+        // Test 2 : transformation de la question
+
+        QueryTransformer queryTransformer =
+                CompressingQueryTransformer.builder()
+                        .chatModel(model)
+                        .build();
+
+        // Combinaison de la transformation et du routage
+
+        RetrievalAugmentor retrievalAugmentor =
+                DefaultRetrievalAugmentor.builder()
+                        .queryTransformer(queryTransformer)
+                        .queryRouter(queryRouter)
+                        .build();
+
+        this.chatMemory =
+                MessageWindowChatMemory.withMaxMessages(20);
+
+        this.assistant = AiServices.builder(Assistant.class)
+                .chatModel(model)
+                .chatMemory(chatMemory)
+                .retrievalAugmentor(retrievalAugmentor)
+                .build();
+    }
+
+    private ContentRetriever creerContentRetriever(
+            String nomDocument,
+            EmbeddingModel embeddingModel) {
+
+        // Phase 1 : ingestion du document
 
         DocumentParser documentParser =
                 new ApacheTikaDocumentParser();
 
-        Document documentRag =
+        Document document =
                 ClassPathDocumentLoader.loadDocument(
-                        "rag.pdf", documentParser);
-
-        Document documentTourisme =
-                ClassPathDocumentLoader.loadDocument(
-                        "tourisme-maroc.pdf", documentParser);
+                        nomDocument, documentParser);
 
         DocumentSplitter splitter =
                 DocumentSplitters.recursive(600, 50);
 
-        List<TextSegment> segments = new ArrayList<>();
-
-        segments.addAll(splitter.split(documentRag));
-        segments.addAll(splitter.split(documentTourisme));
-
-        EmbeddingModel embeddingModel =
-                new AllMiniLmL6V2EmbeddingModel();
+        List<TextSegment> segments = splitter.split(document);
 
         Response<List<Embedding>> response =
                 embeddingModel.embedAll(segments);
@@ -83,38 +126,16 @@ public class LlmClient implements Serializable {
 
         embeddingStore.addAll(listeEmbedding, segments);
 
-        System.out.println("Nombre de segments : " + segments.size());
+        System.out.println(nomDocument
+                + " : " + segments.size() + " segments");
 
         // Phase 2 : recuperation des informations
 
-        ContentRetriever contentRetriever =
-                EmbeddingStoreContentRetriever.builder()
-                        .embeddingStore(embeddingStore)
-                        .embeddingModel(embeddingModel)
-                        .maxResults(4)
-                        .minScore(0.5)
-                        .build();
-
-        // Test 2 : transformation de la question
-
-        QueryTransformer queryTransformer =
-                CompressingQueryTransformer.builder()
-                        .chatModel(model)
-                        .build();
-
-        RetrievalAugmentor retrievalAugmentor =
-                DefaultRetrievalAugmentor.builder()
-                        .queryTransformer(queryTransformer)
-                        .contentRetriever(contentRetriever)
-                        .build();
-
-        this.chatMemory =
-                MessageWindowChatMemory.withMaxMessages(20);
-
-        this.assistant = AiServices.builder(Assistant.class)
-                .chatModel(model)
-                .chatMemory(chatMemory)
-                .retrievalAugmentor(retrievalAugmentor)
+        return EmbeddingStoreContentRetriever.builder()
+                .embeddingStore(embeddingStore)
+                .embeddingModel(embeddingModel)
+                .maxResults(4)
+                .minScore(0.5)
                 .build();
     }
 
