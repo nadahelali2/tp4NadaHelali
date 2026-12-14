@@ -20,6 +20,7 @@ import dev.langchain4j.rag.DefaultRetrievalAugmentor;
 import dev.langchain4j.rag.RetrievalAugmentor;
 import dev.langchain4j.rag.content.retriever.ContentRetriever;
 import dev.langchain4j.rag.content.retriever.EmbeddingStoreContentRetriever;
+import dev.langchain4j.rag.content.retriever.WebSearchContentRetriever;
 import dev.langchain4j.rag.query.Query;
 import dev.langchain4j.rag.query.router.LanguageModelQueryRouter;
 import dev.langchain4j.rag.query.router.QueryRouter;
@@ -28,6 +29,8 @@ import dev.langchain4j.rag.query.transformer.QueryTransformer;
 import dev.langchain4j.service.AiServices;
 import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
+import dev.langchain4j.web.search.WebSearchEngine;
+import dev.langchain4j.web.search.tavily.TavilyWebSearchEngine;
 import jakarta.enterprise.context.Dependent;
 
 import java.io.Serializable;
@@ -66,21 +69,47 @@ public class LlmClient implements Serializable {
         ContentRetriever retrieverTourisme =
                 creerContentRetriever("tourisme-maroc.pdf", embeddingModel);
 
+        // Test 5 : recherche sur Internet avec Tavily
+
+        WebSearchEngine webSearchEngine =
+                TavilyWebSearchEngine.builder()
+                        .apiKey(System.getenv("TAVILY_KEY"))
+                        .build();
+
+        ContentRetriever webContentRetriever =
+                WebSearchContentRetriever.builder()
+                        .webSearchEngine(webSearchEngine)
+                        .maxResults(3)
+                        .build();
+
+        // Routage entre les deux PDF et Internet
+
         Map<ContentRetriever, String> descriptions = Map.of(
+
                 retrieverRag,
-                "Document sur l'intelligence artificielle, les LLM, le fine-tuning et le RAG.",
+                "Document sur l'intelligence artificielle, "
+                        + "les LLM, le fine-tuning, le RAG "
+                        + "et le prompt engineering.",
 
                 retrieverTourisme,
-                "Document sur le tourisme au Maroc, les villes touristiques et la gastronomie marocaine."
+                "Document sur le tourisme au Maroc, "
+                        + "les villes touristiques, les monuments "
+                        + "et la gastronomie marocaine.",
+
+                webContentRetriever,
+                "Recherche sur Internet pour les actualites, "
+                        + "les informations recentes, les evenements "
+                        + "et les questions factuelles non couvertes "
+                        + "par les documents PDF."
         );
 
-        QueryRouter routeurDocuments =
+        QueryRouter routeurSources =
                 new LanguageModelQueryRouter(model, descriptions);
 
-        // Test 4 : eviter le RAG inutile
+        // Test 4 : eviter les recherches inutiles
 
         QueryRouter queryRouter =
-                new MonQueryRouter(model, routeurDocuments);
+                new MonQueryRouter(model, routeurSources);
 
         // Test 2 : transformation de la question
 
@@ -90,8 +119,6 @@ public class LlmClient implements Serializable {
                         .build();
 
         QueryTransformer queryTransformer = query -> {
-
-            // Ne pas transformer les salutations simples
 
             if (estSalutation(query.text())) {
                 return Collections.singletonList(query);
@@ -136,14 +163,14 @@ public class LlmClient implements Serializable {
     private static class MonQueryRouter implements QueryRouter {
 
         private final ChatModel model;
-        private final QueryRouter routeurDocuments;
+        private final QueryRouter routeurSources;
 
         public MonQueryRouter(
                 ChatModel model,
-                QueryRouter routeurDocuments) {
+                QueryRouter routeurSources) {
 
             this.model = model;
-            this.routeurDocuments = routeurDocuments;
+            this.routeurSources = routeurSources;
         }
 
         @Override
@@ -160,19 +187,24 @@ public class LlmClient implements Serializable {
             String question = """
                     Tu es un classificateur de requetes.
 
-                    Determine si la requete concerne au moins
-                    un des domaines suivants :
+                    Reponds oui si la requete concerne :
 
                     - Intelligence artificielle, machine learning,
                       LLM, fine-tuning, RAG, prompt engineering.
                     - Tourisme au Maroc, villes, monuments,
                       gastronomie marocaine.
                     - Questions relatives aux documents fournis.
+                    - Actualites, evenements recents ou informations
+                      factuelles necessitant une recherche Internet.
 
-                    Si la requete concerne un de ces domaines,
-                    reponds oui, meme si tu connais deja la reponse.
+                    Pour les domaines couverts par les PDF,
+                    reponds oui meme si tu connais deja la reponse.
 
-                    Sinon, reponds non.
+                    Reponds non pour les salutations, remerciements,
+                    calculs simples, demandes de traduction simples
+                    et conversations sans besoin de recherche.
+
+                    En cas de doute, reponds oui.
 
                     Reponds uniquement par oui ou non.
                     Ne reponds pas a la requete elle-meme.
@@ -198,7 +230,7 @@ public class LlmClient implements Serializable {
 
                 System.out.println("Test 4 - RAG active");
 
-                return routeurDocuments.route(query);
+                return routeurSources.route(query);
             }
         }
     }
@@ -245,12 +277,14 @@ public class LlmClient implements Serializable {
     }
 
     public void setSystemRole(String systemRole) {
+
         this.systemRole = systemRole;
         this.chatMemory.clear();
         this.chatMemory.add(SystemMessage.from(systemRole));
     }
 
     public String envoyerRequete(String question) {
+
         return this.assistant.chat(question);
     }
 }
