@@ -31,11 +31,15 @@ import dev.langchain4j.store.embedding.EmbeddingStore;
 import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import dev.langchain4j.web.search.WebSearchEngine;
 import dev.langchain4j.web.search.tavily.TavilyWebSearchEngine;
+
+import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.Dependent;
+import jakarta.inject.Inject;
 
 import java.io.Serializable;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,14 +48,31 @@ import java.util.Map;
 public class LlmClient implements Serializable {
 
     private String systemRole;
+
     private Assistant assistant;
+
     private ChatMemory chatMemory;
 
+    private ChatModel model;
+
+    private Map<ContentRetriever, String> descriptions;
+
+    private ContentRetriever retrieverDocumentsLocaux;
+
+    private boolean documentsLocauxDisponibles = false;
+
+    @Inject
+    private MagasinEmbeddings magasinEmbeddings;
+
     public LlmClient() {
+    }
+
+    @PostConstruct
+    public void initialiser() {
 
         String cle = System.getenv("GEMINI_KEY");
 
-        ChatModel model = GoogleGenAiChatModel.builder()
+        this.model = GoogleGenAiChatModel.builder()
                 .apiKey(cle)
                 .modelName("gemini-3.5-flash-lite")
                 .logRequests(true)
@@ -69,7 +90,7 @@ public class LlmClient implements Serializable {
         ContentRetriever retrieverTourisme =
                 creerContentRetriever("tourisme-maroc.pdf", embeddingModel);
 
-        // Test 5 : recherche sur Internet avec Tavily
+        // Test 5 : recherche Web avec Tavily
 
         WebSearchEngine webSearchEngine =
                 TavilyWebSearchEngine.builder()
@@ -82,26 +103,74 @@ public class LlmClient implements Serializable {
                         .maxResults(3)
                         .build();
 
-        // Routage entre les deux PDF et Internet
+        // Optionnel : documents PDF charges par l'utilisateur
 
-        Map<ContentRetriever, String> descriptions = Map.of(
+        this.retrieverDocumentsLocaux =
+                EmbeddingStoreContentRetriever.builder()
+                        .embeddingStore(
+                                magasinEmbeddings.getEmbeddingStore())
+                        .embeddingModel(
+                                magasinEmbeddings.getEmbeddingModel())
+                        .maxResults(4)
+                        .minScore(0.5)
+                        .build();
 
+        this.descriptions = new LinkedHashMap<>();
+
+        descriptions.put(
                 retrieverRag,
                 "Document sur l'intelligence artificielle, "
                         + "les LLM, le fine-tuning, le RAG "
-                        + "et le prompt engineering.",
+                        + "et le prompt engineering.");
 
+        descriptions.put(
                 retrieverTourisme,
                 "Document sur le tourisme au Maroc, "
                         + "les villes touristiques, les monuments "
-                        + "et la gastronomie marocaine.",
+                        + "et la gastronomie marocaine.");
 
+        descriptions.put(
                 webContentRetriever,
                 "Recherche sur Internet pour les actualites, "
                         + "les informations recentes, les evenements "
                         + "et les questions factuelles non couvertes "
-                        + "par les documents PDF."
-        );
+                        + "par les documents PDF.");
+
+        this.chatMemory =
+                MessageWindowChatMemory.withMaxMessages(20);
+
+        construireAssistant();
+    }
+
+    /**
+     * Activation des documents charges par l'utilisateur.
+     */
+    public void activerDocumentsLocaux() {
+
+        if (!documentsLocauxDisponibles) {
+
+            documentsLocauxDisponibles = true;
+
+            descriptions.put(
+                    retrieverDocumentsLocaux,
+                    "Documents PDF locaux charges par l'utilisateur. "
+                            + "Utiliser cette source pour les questions "
+                            + "sur les fichiers ajoutes, leurs contenus, "
+                            + "leurs resumes et les QCM associes.");
+
+            construireAssistant();
+
+            System.out.println(
+                    "Upload PDF - Source documentaire locale activee");
+        }
+    }
+
+    /**
+     * Construction de l'assistant et du routeur.
+     */
+    private void construireAssistant() {
+
+        // Test 3 et Test 5 : routage des sources
 
         QueryRouter routeurSources =
                 new LanguageModelQueryRouter(model, descriptions);
@@ -109,7 +178,11 @@ public class LlmClient implements Serializable {
         // Test 4 : eviter les recherches inutiles
 
         QueryRouter queryRouter =
-                new MonQueryRouter(model, routeurSources);
+                new MonQueryRouter(
+                        model,
+                        routeurSources,
+                        documentsLocauxDisponibles,
+                        retrieverDocumentsLocaux);
 
         // Test 2 : transformation de la question
 
@@ -120,14 +193,14 @@ public class LlmClient implements Serializable {
 
         QueryTransformer queryTransformer = query -> {
 
-            if (estSalutation(query.text())) {
+            if (estSalutation(query.text())
+                    || concerneDocumentLocal(query.text())) {
+
                 return Collections.singletonList(query);
             }
 
             return compressingTransformer.transform(query);
         };
-
-        // Combinaison des fonctionnalites
 
         RetrievalAugmentor retrievalAugmentor =
                 DefaultRetrievalAugmentor.builder()
@@ -135,17 +208,12 @@ public class LlmClient implements Serializable {
                         .queryRouter(queryRouter)
                         .build();
 
-        this.chatMemory =
-                MessageWindowChatMemory.withMaxMessages(20);
-
         this.assistant = AiServices.builder(Assistant.class)
                 .chatModel(model)
                 .chatMemory(chatMemory)
                 .retrievalAugmentor(retrievalAugmentor)
                 .build();
     }
-
-    // Identification des salutations simples
 
     private static boolean estSalutation(String texte) {
 
@@ -158,19 +226,51 @@ public class LlmClient implements Serializable {
         );
     }
 
+    /**
+     * Identification des demandes explicites
+     * concernant un document local.
+     */
+    private static boolean concerneDocumentLocal(String texte) {
+
+        String question = texte.toLowerCase(Locale.ROOT);
+
+        return question.contains("pdf chargé")
+                || question.contains("pdf ajouté")
+                || question.contains("document chargé")
+                || question.contains("document ajouté")
+                || question.contains("fichier chargé")
+                || question.contains("fichier ajouté")
+                || question.contains("document local")
+                || question.contains("fichier local")
+                || question.contains("pdf local");
+    }
+
     // Test 4 : routeur personnalise
 
     private static class MonQueryRouter implements QueryRouter {
 
         private final ChatModel model;
+
         private final QueryRouter routeurSources;
+
+        private final boolean documentsLocauxDisponibles;
+
+        private final ContentRetriever retrieverDocumentsLocaux;
 
         public MonQueryRouter(
                 ChatModel model,
-                QueryRouter routeurSources) {
+                QueryRouter routeurSources,
+                boolean documentsLocauxDisponibles,
+                ContentRetriever retrieverDocumentsLocaux) {
 
             this.model = model;
             this.routeurSources = routeurSources;
+
+            this.documentsLocauxDisponibles =
+                    documentsLocauxDisponibles;
+
+            this.retrieverDocumentsLocaux =
+                    retrieverDocumentsLocaux;
         }
 
         @Override
@@ -184,6 +284,18 @@ public class LlmClient implements Serializable {
                 return Collections.emptyList();
             }
 
+            // Priorite aux documents locaux si demandes explicitement
+
+            if (documentsLocauxDisponibles
+                    && concerneDocumentLocal(query.text())) {
+
+                System.out.println(
+                        "Upload PDF - Recherche dans les documents locaux");
+
+                return Collections.singletonList(
+                        retrieverDocumentsLocaux);
+            }
+
             String question = """
                     Tu es un classificateur de requetes.
 
@@ -194,6 +306,8 @@ public class LlmClient implements Serializable {
                     - Tourisme au Maroc, villes, monuments,
                       gastronomie marocaine.
                     - Questions relatives aux documents fournis.
+                    - Documents PDF charges par l'utilisateur,
+                      leurs contenus, resumes ou QCM.
                     - Actualites, evenements recents ou informations
                       factuelles necessitant une recherche Internet.
 
@@ -263,8 +377,8 @@ public class LlmClient implements Serializable {
 
         embeddingStore.addAll(listeEmbedding, segments);
 
-        System.out.println(nomDocument
-                + " : " + segments.size() + " segments");
+        System.out.println(
+                nomDocument + " : " + segments.size() + " segments");
 
         // Phase 2 : recuperation des informations
 
@@ -279,7 +393,9 @@ public class LlmClient implements Serializable {
     public void setSystemRole(String systemRole) {
 
         this.systemRole = systemRole;
+
         this.chatMemory.clear();
+
         this.chatMemory.add(SystemMessage.from(systemRole));
     }
 

@@ -1,74 +1,158 @@
 package ma.emsi.nadahelali.jsf;
 
 import ma.emsi.nadahelali.llm.LlmClient;
+import ma.emsi.nadahelali.llm.MagasinEmbeddings;
 import jakarta.faces.application.FacesMessage;
 import jakarta.faces.context.FacesContext;
 import jakarta.faces.model.SelectItem;
 import jakarta.faces.view.ViewScoped;
 import jakarta.inject.Inject;
 import jakarta.inject.Named;
+import jakarta.servlet.http.Part;
 
+import java.io.InputStream;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Backing bean pour la page JSF index.xhtml.
- * Portée view pour conserver l'état de la conversation qui dure pendant plusieurs requêtes HTTP.
- * La portée view nécessite l'implémentation de Serializable (le backing bean peut être mis en mémoire secondaire).
  */
 @Named
 @ViewScoped
 public class Bb implements Serializable {
 
-    /**
-     * Rôle "système" que l'on attribue au LLM.
-     * Possible d'écrire un nouveau rôle dans la liste déroulante.
-     */
     private String roleSysteme;
 
-    /**
-     * Quand le rôle est choisi par l'utilisateur dans la liste déroulante,
-     * il n'est plus possible de le modifier (voir code de la page JSF), sauf si on veut un nouveau chat.
-     */
     private boolean roleSystemeChangeable = true;
 
-    /**
-     * Liste de tous les rôles de l'API prédéfinis.
-     */
     private List<SelectItem> listeRolesSysteme;
 
-    /**
-     * Dernière question posée par l'utilisateur.
-     */
     private String question;
 
-    /**
-     * Dernière réponse de l'API du LLM.
-     */
     private String reponse;
 
-    /**
-     * La conversation depuis le début.
-     */
     private StringBuilder conversation = new StringBuilder();
 
-    /**
-     * Client pour communiquer avec le LLM.
-     */
     @Inject
     private LlmClient llmClient;
 
-    /**
-     * Contexte JSF. Utilisé pour qu'un message d'erreur s'affiche dans le formulaire.
-     */
     @Inject
     private FacesContext facesContext;
 
-    /**
-     * Obligatoire pour un bean CDI (classe gérée par CDI), s'il y a un autre constructeur.
-     */
+    // Upload de fichiers PDF
+
+    @Inject
+    private MagasinEmbeddings magasinEmbeddings;
+
+    private transient Part fichier;
+
+    private String messagePourChargementFichier;
+
     public Bb() {
+    }
+
+    public Part getFichier() {
+        return fichier;
+    }
+
+    public void setFichier(Part fichier) {
+        this.fichier = fichier;
+    }
+
+    public String getMessagePourChargementFichier() {
+        return messagePourChargementFichier;
+    }
+
+    /**
+     * Téléchargement de fichier PDF qui est ajouté
+     * dans la base de données vectorielle.
+     */
+    public void upload() {
+
+        if (this.fichier == null) {
+            messagePourChargementFichier =
+                    "Veuillez sélectionner un fichier PDF.";
+            return;
+        }
+
+        try {
+
+            String nomFichier = fichier.getSubmittedFileName();
+
+            if (nomFichier == null ||
+                    !nomFichier.toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+
+                messagePourChargementFichier =
+                        "Seuls les fichiers PDF sont acceptés.";
+                return;
+            }
+
+            if (fichier.getSize() == 0) {
+
+                messagePourChargementFichier =
+                        "Le fichier est vide.";
+                return;
+            }
+
+            if (fichier.getSize() > 10 * 1024 * 1024) {
+
+                messagePourChargementFichier =
+                        "La taille maximale autorisée est de 10 Mo.";
+                return;
+            }
+
+            // Vérification de la signature du PDF
+
+            try (InputStream inputStream = fichier.getInputStream()) {
+
+                byte[] signature = inputStream.readNBytes(5);
+
+                if (!java.util.Arrays.equals(
+                        signature,
+                        new byte[]{37, 80, 68, 70, 45})) {
+
+                    messagePourChargementFichier =
+                            "Le fichier sélectionné n'est pas un PDF valide.";
+                    return;
+                }
+            }
+
+            // Chargement dans le magasin d'embeddings
+
+            try (InputStream inputStream = fichier.getInputStream()) {
+
+                magasinEmbeddings.ajouter(inputStream);
+            }
+
+            llmClient.activerDocumentsLocaux();
+
+            messagePourChargementFichier =
+                    "Fichier " + nomFichier
+                            + " chargé avec succès. Il est disponible pour le RAG.";
+
+            System.out.println(
+                    "Upload PDF - Fichier charge : " + nomFichier);
+
+        } catch (Exception e) {
+
+            messagePourChargementFichier =
+                    "Erreur lors du chargement du fichier PDF.";
+
+            e.printStackTrace();
+
+        } finally {
+
+            try {
+                fichier.delete();
+            } catch (Exception e) {
+                System.err.println(
+                        "Impossible de supprimer le fichier temporaire.");
+            }
+
+            fichier = null;
+        }
     }
 
     public String getRoleSysteme() {
@@ -95,11 +179,6 @@ public class Bb implements Serializable {
         return reponse;
     }
 
-    /**
-     * setter indispensable pour le textarea.
-     *
-     * @param reponse la réponse à la question.
-     */
     public void setReponse(String reponse) {
         this.reponse = reponse;
     }
@@ -114,64 +193,69 @@ public class Bb implements Serializable {
 
     /**
      * Envoie la question au LLM.
-     *
-     * @return null pour rester sur la même page.
      */
     public String envoyer() {
+
         if (question == null || question.isBlank()) {
-            // Erreur ! Le formulaire va être réaffiché en réponse à la requête POST, avec un message d'erreur.
-            FacesMessage message = new FacesMessage(FacesMessage.SEVERITY_ERROR,
-                    "Texte question vide", "Il manque le texte de la question");
+
+            FacesMessage message = new FacesMessage(
+                    FacesMessage.SEVERITY_ERROR,
+                    "Texte question vide",
+                    "Il manque le texte de la question");
+
             facesContext.addMessage(null, message);
+
             return null;
         }
 
         if (this.conversation.isEmpty()) {
+
             this.llmClient.setSystemRole(this.roleSysteme);
 
-            // Invalide la liste pour changer le rôle système
             this.roleSystemeChangeable = false;
         }
 
-        this.reponse = this.llmClient.envoyerRequete(this.question);
+        this.reponse =
+                this.llmClient.envoyerRequete(this.question);
 
-        // La conversation contient l'historique des questions-réponses depuis le début.
         afficherConversation();
+
         return null;
     }
 
     /**
      * Pour un nouveau chat.
-     * Termine la portée view en retournant "index" (la page index.xhtml sera affichée après le traitement
-     * effectué pour construire la réponse) et pas null. null aurait indiqué de rester dans la même page (index.xhtml)
-     * sans changer de vue.
-     * Le fait de changer de vue va faire supprimer l'instance en cours du backing bean par CDI et donc on reprend
-     * tout comme au début puisqu'une nouvelle instance du backing va être utilisée par la page index.xhtml.
-     *
-     * @return "index"
      */
     public String nouveauChat() {
         return "index";
     }
 
     /**
-     * Pour afficher la conversation dans le textArea de la page JSF.
+     * Pour afficher la conversation dans le textArea.
      */
     private void afficherConversation() {
-        this.conversation.append("== User:\n").append(question).append("\n== Serveur:\n").append(reponse).append("\n");
+
+        this.conversation
+                .append("== User:\n")
+                .append(question)
+                .append("\n== Serveur:\n")
+                .append(reponse)
+                .append("\n");
     }
 
     public List<SelectItem> getRolesSysteme() {
+
         if (this.listeRolesSysteme == null) {
-            // Génère les rôles de l'API prédéfinis
+
             this.listeRolesSysteme = new ArrayList<>();
-            // Vous pouvez évidemment écrire ces rôles dans la langue que vous voulez.
+
             String role = """
                     You are a helpful assistant. You help the user to find the information they need.
                     If the user type a question, you answer it.
                     """;
-            // 1er argument : la valeur du rôle, 2ème argument : le libellé du rôle
-            this.listeRolesSysteme.add(new SelectItem(role, "Assistant"));
+
+            this.listeRolesSysteme.add(
+                    new SelectItem(role, "Assistant"));
 
             role = """
                     You are an interpreter. You translate from English to French and from French to English.
@@ -179,14 +263,18 @@ public class Bb implements Serializable {
                     If the user type an English text, you translate it into French.
                     If the text contains only one to three words, give some examples of usage of these words in English.
                     """;
-            this.listeRolesSysteme.add(new SelectItem(role, "Traducteur Anglais-Français"));
+
+            this.listeRolesSysteme.add(
+                    new SelectItem(role, "Traducteur Anglais-Français"));
 
             role = """
                     Your are a travel guide. If the user type the name of a country or of a town,
                     you tell them what are the main places to visit in the country or the town
                     are you tell them the average price of a meal.
                     """;
-            this.listeRolesSysteme.add(new SelectItem(role, "Guide touristique"));
+
+            this.listeRolesSysteme.add(
+                    new SelectItem(role, "Guide touristique"));
         }
 
         return this.listeRolesSysteme;
